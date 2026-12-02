@@ -1,467 +1,510 @@
 package com.yce.service;
 
+import com.github.pagehelper.PageHelper;
+import com.github.pagehelper.PageInfo;
 import com.yce.constant.Constant;
 import com.yce.constant.MessageCode;
 import com.yce.daoMapper.InfantAnbunMapper;
-import com.yce.dto.CommonListResponseDto;
+import com.yce.daoMapper.InfantFumeiAreaMapper;
+import com.yce.daoMapper.InfantSummary_2_Mapper;
+import com.yce.dto.CommonException;
 import com.yce.dto.CommonRequestBaseDto;
 import com.yce.dto.CommonResponse;
 import com.yce.dto.UserInfoToken;
-import com.yce.dto.gakuseki_db.GakusekiDbImportKbnInfoDto;
-import com.yce.dto.infant.InfantAnbunDetailDto;
-import com.yce.dto.infant.InfantAnbunReqInfoDto;
+import com.yce.dto.infant.InfantSummary_2_DetailDto;
 import com.yce.entities.InfantAnbunSettingInfoEntity;
+import com.yce.entities.InfantS1Entity;
+import com.yce.entities.InfantS2Entity;
 import com.yce.service.common.CommonResponseFactory;
 import com.yce.utils.EmptyUtil;
+import com.yce.utils.FileEditUtil;
+import com.yce.utils.PoiExcelUtil;
+import jakarta.servlet.http.HttpServletResponse;
 import lombok.extern.slf4j.Slf4j;
+import org.apache.poi.ss.usermodel.Sheet;
+import org.apache.poi.ss.usermodel.Workbook;
+import org.apache.poi.ss.usermodel.WorkbookFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.config.ConfigurableBeanFactory;
 import org.springframework.context.annotation.Scope;
+import org.springframework.core.io.ClassPathResource;
+import org.springframework.core.io.Resource;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
-import java.util.Arrays;
 import java.util.List;
-import java.util.Objects;
 
 /**
- * 幼児集計：按分率関連機能
+ * 幼児2次集計（特調校按分）
  */
 @Service
 @Scope(ConfigurableBeanFactory.SCOPE_PROTOTYPE)
 @Slf4j
 @Transactional(rollbackFor=Throwable.class)
-public class InfantAnbunService {
-
-    @Autowired
-    private InfantAnbunMapper infantAnbunMapper;
+public class InfantSummary_2_Service {
 
     @Autowired
     private CommonResponseFactory commonResponseFactory;
-    
+
     @Autowired
-    private GakusekiDbService gakusekiDbService;
+    private InfantFumeiAreaMapper sqlFumei;
 
-    // リスト区分
-    private final String LIST_FLG_AUTO       = "";  // 自動集計結果リスト（デフォルト）
-    private final String LIST_FLG_REGISTERED = "1"; // 登録済みリスト
+    @Autowired
+    private InfantSummary_2_Mapper sqlS2;
 
-    // 学籍区分・学校区分
-    private final String GAKUSEKI_KBN_ELEM = "1"; // 学籍区分：小学校
-    private final String SCHOOL_KBN_ELEM   = "1"; // 学校区分：小学校
+    @Autowired
+    private InfantAnbunMapper sqlAnbun;
 
-    // 按分率の小数桁数（学校別按分率設定の型 decimal(5,3) に合わせる）
-    private final int ANBUN_RATE_SCALE = 3;
-    // 按分率の計算途中の小数桁数（端数処理は最後に1回だけ行う）
-    private final int ANBUN_RATE_CALC_SCALE = 10;
+    // 学校区分
+    private final String SCHOOL_KBN_ELEM = "1"; // 学校区分：小学校
+
+    //エクセル出力用固定データ
+    private final String PRINT_TEMPLATE_FILE_NM = "excel/2次集計結果テンプレートファイル.xlsx";
+    private final String PRINT_OUTPUT_FILE_NM = "2次集計結果情報.xlsx";
+    private final String SAVE_DIR = "infantSummary2";
+    private final String PRINT_TMP_DIR =  "/excel/output";
+    private final String PRINT_SHITEI_KOU = "指定校";
+    private final String PRINT_INFANT_COUNT = "幼児数";
+    private final String PRINT_UKEIRE_KOU_1 = "受入校①";
+    private final String PRINT_UKEIRE_KOU_2 = "受入校②";
+    private final String PRINT_INFANT_ANBUN_COUNT = "按分人数";
+    private final String PRINT_AFTER_ANBUN_SHITEIKOU_INFANT_COUNT = "按分後指定校人数";
 
     /**
-     * 按分率リスト
-     * @param reqData
+     * 2次集計処理実行情報
+     * 2次集計の実行情報（集計実行日・集計実行者）と、集計実行で保存した2次集計結果リストを返す
+     * ※2次集計が未実行の場合は、info:nullを返す
+     * @param reqDto
      * @return
      * @throws Throwable
      */
-    public CommonResponse<CommonListResponseDto> getAnbunList(InfantAnbunReqInfoDto reqData) throws Throwable {
+    public CommonResponse selectOne_S2_ExecuteInfo(CommonRequestBaseDto reqDto) throws Throwable{
 
-        Integer reqYear = reqData.getYear();
-        // 未指定（null）は空文字と同じく自動集計結果リストとして扱う
-        String reqListFlg = reqData.getList_flg() == null ? LIST_FLG_AUTO : reqData.getList_flg();
+        // 入力チェック
+        if( reqDto.getYear() == null || reqDto.getYear() < Constant.targetMinYear ){
+            return this.commonResponseFactory.createAddMsg(MessageCode.VALIDATION_FAIL, "年度は" + Constant.targetMinYear + "以上を指定してください");
+        }
+
+        InfantS2Entity et = this.sqlS2.selectOne_S2_ExecuteInfo(reqDto.getYear());
+
+        if(et == null){
+            // 実行情報無しなら、info:nullを返してあげる（FEに託す※メッセージ内容は画面では利用しないけど記録用としてレスポンス）
+            return this.commonResponseFactory.warn(MessageCode.W_NOT_EXEC_SYUKEI_S2);
+        }
+
+        // ページネーション（page_sizeが未指定/0以下の場合は全件取得）
+        Integer reqPageSize = reqDto.getPage_size();
+        boolean isPaging = reqPageSize != null && reqPageSize > 0;
+        if( isPaging ){
+            // 改ページ設定
+            int reqCurrentPage = reqDto.getCurrent_page() == null ? 1 : reqDto.getCurrent_page();
+            PageHelper.startPage(reqCurrentPage, reqPageSize);
+        }
+
+        // 2次集計結果（集計実行時に保存したもの）
+        List<InfantSummary_2_DetailDto> s2List = this.sqlS2.selectList_S2_result(reqDto.getYear(), SCHOOL_KBN_ELEM);
+        PageInfo<InfantSummary_2_DetailDto> pageInfo = new PageInfo<>(s2List);
+
+        et.setSummary_2_list(s2List);
+        et.setPage_size(isPaging ? reqPageSize : 0);
+        et.setCurrent_page(pageInfo.getPageNum());
+        et.setTotal_size((int) pageInfo.getTotal());
+
+        return this.commonResponseFactory.success(et);
+
+    }
+
+    /**
+     * 2次集計 実行
+     * 1次集計結果を「指定校：受入校①：受入校②」ごとに集計し、採用按分率で受入校①②へ按分した結果を
+     * 集計表2次テーブル（infant_summaries_s2）に登録する（対象年度のデータを洗替）
+     * ※1次集計が未実行の場合は登録しない
+     * @param reqDto
+     * @param uToken
+     * @return 更新後の実行情報
+     * @throws Throwable
+     */
+    public CommonResponse execute_S2(CommonRequestBaseDto reqDto, UserInfoToken uToken) throws Throwable{
+
+        Integer reqYear = reqDto.getYear();
 
         // 入力チェック
         if( reqYear == null || reqYear < Constant.targetMinYear ){
             return this.commonResponseFactory.createAddMsg(MessageCode.VALIDATION_FAIL, "年度は" + Constant.targetMinYear + "以上を指定してください");
         }
 
-        // 入力チェック
-        if( ! LIST_FLG_AUTO.equals(reqListFlg) && ! LIST_FLG_REGISTERED.equals(reqListFlg) ){
-            return this.commonResponseFactory.createAddMsg(MessageCode.VALIDATION_FAIL, "リスト区分は空文字または" + LIST_FLG_REGISTERED + "を指定してください");
+        // 2次集計は1次集計結果を元にするため、1次集計が未実行なら処理中断
+        InfantS1Entity s1Et = this.sqlFumei.selectOne_S1_ExecuteInfo(reqYear);
+        if( s1Et == null ){
+            return this.commonResponseFactory.warn(MessageCode.W_NOT_EXEC_SYUKEI_S1);
         }
 
-        List<InfantAnbunDetailDto> anbunList;
-        if( LIST_FLG_REGISTERED.equals(reqListFlg) ){
-
-            // 按分率 登録済みリスト取得
-            anbunList = this.infantAnbunMapper.selectListAnbunRegistered(reqYear, SCHOOL_KBN_ELEM);
-
-            // 按分率登録が未実行の場合は、info:nullで返す
-            if( EmptyUtil.isEmpty(anbunList) ){
-                return this.commonResponseFactory.warn(MessageCode.W_NOT_EXEC_ANBUN_REGISTER);
-            }
-
-        }else{
-
-            // 按分率 自動集計結果リスト取得
-            anbunList = this.selectListAnbunAutoCalc(reqYear);
-
-            // 集計できない（学籍DB（小学生）または学区域情報が未登録）場合は、info:nullで返す
-            if( EmptyUtil.isEmpty(anbunList) ){
-                return this.commonResponseFactory.warn(MessageCode.W_NO_DATA_ANBUN_LIST);
-            }
-        }
-
-        // ページネーションは行わず全件返却
-        CommonListResponseDto<InfantAnbunDetailDto> res = new CommonListResponseDto<>();
-        res.setReturn_list(anbunList);
-        res.setPage_size(0);
-        res.setCurrent_page(1);
-        res.setTotal_size(anbunList.size());
-
-        return commonResponseFactory.success(res);
-    }
-
-    /**
-     * 按分率登録 実行情報取得
-     * @param reqData
-     * @return
-     * @throws Throwable
-     */
-    public CommonResponse<InfantAnbunSettingInfoEntity> getAnbunInfo(CommonRequestBaseDto reqData) throws Throwable {
-
-        // 入力チェック
-        if( reqData.getYear() == null || reqData.getYear() < Constant.targetMinYear ){
-            return this.commonResponseFactory.createAddMsg(MessageCode.VALIDATION_FAIL, "年度は" + Constant.targetMinYear + "以上を指定してください");
-        }
-
-        InfantAnbunSettingInfoEntity et = this.infantAnbunMapper.selectOneAnbunSettingInfo(reqData.getYear());
-
-        if( et == null ){
-            // 実行情報無しなら、info:nullを返してあげる（FEに託す※メッセージ内容は画面では利用しないけど記録用としてレスポンス）
+        // 採用按分率で受入校へ按分するため、按分率登録が未実行なら処理中断
+        InfantAnbunSettingInfoEntity anbunEt = this.sqlAnbun.selectOneAnbunSettingInfo(reqYear);
+        if( anbunEt == null ){
             return this.commonResponseFactory.warn(MessageCode.W_NOT_EXEC_ANBUN_REGISTER);
         }
 
-        return this.commonResponseFactory.success(et);
-    }
+        // ========== 集計処理実行  ==========
+        List<InfantSummary_2_DetailDto> s2List = this.sqlS2.selectList_S2_calc(reqYear, SCHOOL_KBN_ELEM);
 
-    /**
-     * 按分率登録
-     * 自動集計結果を、対象年度の学校別按分率設定として登録する（対象年度のデータを洗替）
-     * ※採用按分率（fix_anbun_rate）には当年按分率を登録する
-     * @param reqData
-     * @param uToken
-     * @return
-     * @throws Throwable
-     */
-    public CommonResponse<InfantAnbunSettingInfoEntity> registerAnbun(CommonRequestBaseDto reqData, UserInfoToken uToken) throws Throwable {
-
-        Integer reqYear = reqData.getYear();
-
-        // 入力チェック
-        if( reqYear == null || reqYear < Constant.targetMinYear ){
-            return this.commonResponseFactory.createAddMsg(MessageCode.VALIDATION_FAIL, "年度は" + Constant.targetMinYear + "以上を指定してください");
+        // 1次集計結果が0件の場合も、集計対象が無いため処理中断
+        if( EmptyUtil.isEmpty(s2List) ){
+            return this.commonResponseFactory.warn(MessageCode.W_NOT_EXEC_SYUKEI_S1);
         }
 
-        // 学籍DB（小学校）の全区域登録が終わってないと実行できません
-        GakusekiDbImportKbnInfoDto gakusekiDbDt = this.gakusekiDbService.createImportKbnInfo(reqYear, "1");
-        if( ! "1".equals(gakusekiDbDt.getComplate_flg()) ){
-            return this.commonResponseFactory.warn(MessageCode.W_NOT_COMPLETE_GAKUSEKI_DB_IMPORT);
-        }
-        
-        // 按分率 自動集計結果リスト取得（登録時点の学籍DB・学区域情報で集計し直す）
-        List<InfantAnbunDetailDto> anbunList = this.selectListAnbunAutoCalc(reqYear);
-
-        // 集計できない（学籍DB（小学生）または学区域情報が未登録）場合は登録しない
-        if( EmptyUtil.isEmpty(anbunList) ){
-            return this.commonResponseFactory.warn(MessageCode.W_NO_DATA_ANBUN_LIST);
+        // 受入校への按分人数・按分後の人数を計算
+        for( InfantSummary_2_DetailDto dto : s2List ){
+            this.calcAnbunCount(dto);
         }
 
-        // 学校マスタに未登録の学校がある場合は登録しない（学校別按分率設定の学校コードは必須のため）
-//        List<String> noMasterCodeList = anbunList.stream()
-//                .flatMap(dto -> Stream.of(
-//                        this.isNoSchoolMaster(dto.getShiteikou_code_pre(), dto.getShiteikou_code_gov()) ? dto.getShiteikou_code() : null,
-//                        this.isNoSchoolMaster(dto.getUkeirekou_code_pre(), dto.getUkeirekou_code_gov()) ? dto.getUkeirekou_code() : null,
-//                        // 受入校②は、受入校が2校の区域のみチェック
-//                        this.hasUkeirekou2(dto) && this.isNoSchoolMaster(dto.getUkeirekou2_code_pre(), dto.getUkeirekou2_code_gov()) ? dto.getUkeirekou2_code() : null
-//                ))
-//                .filter(Objects::nonNull)
-//                .distinct()
-//                .sorted()
-//                .toList();
-//        if( EmptyUtil.isNotEmpty(noMasterCodeList) ){
-//            return this.commonResponseFactory.createAddMsg(MessageCode.VALIDATION_FAIL,
-//                    "学校マスタに学校コード（教育委員会・国指定）が登録されていない学校があります\n学校コード：" + String.join(",", noMasterCodeList));
-//        }
+        // 集計表2次テーブルを洗替
+        this.sqlS2.deleteSummary_2(reqYear);
 
-        // 対象年度の学校別按分率設定を洗替
-        this.infantAnbunMapper.deleteAnbunSetting(reqYear);
+        for (int i = 0; i < s2List.size(); i += Constant.BATCH_SIZE) {
 
-        for (int i = 0; i < anbunList.size(); i += Constant.BATCH_SIZE) {
-
-            List<InfantAnbunDetailDto> batch = anbunList.subList(i, Math.min(i + Constant.BATCH_SIZE, anbunList.size()));
+            List<InfantSummary_2_DetailDto> batch = s2List.subList(i, Math.min(i + Constant.BATCH_SIZE, s2List.size()));
 
             //DBデータ作成
-            this.infantAnbunMapper.insertListAnbunSetting(reqYear, batch);
+            this.sqlS2.insertSummary_2(reqYear, batch);
         }
 
-        // 実行情報更新
-        this.infantAnbunMapper.updateInsertAnbunSettingInfo(reqYear, uToken);
+        // 集計情報更新
+        this.sqlS2.updateInsert_S2_ExecuteInfo(reqYear, uToken);
 
         // レスポンス作成（更新後の実行情報）
-        InfantAnbunSettingInfoEntity infoEt = this.infantAnbunMapper.selectOneAnbunSettingInfo(reqYear);
+        InfantS2Entity infoEt = this.sqlS2.selectOne_S2_ExecuteInfo(reqYear);
 
         return this.commonResponseFactory.success(infoEt);
     }
 
     /**
-     * 按分率 自動集計結果リスト取得
-     * 学籍DB・学区域情報から「指定校：受入校①：受入校②」ごとの学年別人数と過去3年分の採用按分率を取得し、
-     * 当年按分率・直近3年平均按分率を計算して設定する（受入校②は、受入校が2校の区域のみ）
-     * @param year 対象年度
-     * @return 集計できない場合は空のリスト
-     * @throws Throwable
+     * 受入校①②への按分人数・按分後の人数を計算して設定
+     * 按分人数 = 指定校の人数 × 按分率（受入校①②それぞれ、年齢ごとに小数第1位で四捨五入）
+     * 按分後の人数 = 指定校の人数 - 受入校①への按分人数 - 受入校②への按分人数
+     * ※按分率が無い（受入なし・受入校②なし・按分率未登録）場合は按分人数0人
+     * ※四捨五入により受入校①②の按分人数の合計が指定校の人数を超える場合は、
+     *   按分後の人数がマイナスにならないよう、受入校②の按分人数を減らす
      */
-    private List<InfantAnbunDetailDto> selectListAnbunAutoCalc(Integer year) throws Throwable {
+    private void calcAnbunCount(InfantSummary_2_DetailDto dto) {
 
-        List<InfantAnbunDetailDto> anbunList = this.infantAnbunMapper.selectListAnbunAuto(year, GAKUSEKI_KBN_ELEM, SCHOOL_KBN_ELEM);
+        // 0歳～5歳の人数（配列の添字0=0歳）
+        Integer[] shiteiCnts = {
+                dto.getShiteikou_count_age_0(), dto.getShiteikou_count_age_1(), dto.getShiteikou_count_age_2(),
+                dto.getShiteikou_count_age_3(), dto.getShiteikou_count_age_4(), dto.getShiteikou_count_age_5()
+        };
 
-        // 当年按分率・直近3年平均按分率を計算
-        for( InfantAnbunDetailDto dto : anbunList ){
-
-            // 1年生～6年生の人数（配列の添字0=1年生）
-            Integer[] shiteiCnts = {
-                    dto.getShiteikou_cnt_g1(), dto.getShiteikou_cnt_g2(), dto.getShiteikou_cnt_g3(),
-                    dto.getShiteikou_cnt_g4(), dto.getShiteikou_cnt_g5(), dto.getShiteikou_cnt_g6()
-            };
-            Integer[] ukeireCnts = {
-                    dto.getUkeirekou_cnt_g1(), dto.getUkeirekou_cnt_g2(), dto.getUkeirekou_cnt_g3(),
-                    dto.getUkeirekou_cnt_g4(), dto.getUkeirekou_cnt_g5(), dto.getUkeirekou_cnt_g6()
-            };
-            // 受入校②なしの場合はすべてnull（=0人として扱う）
-            Integer[] ukeire2Cnts = {
-                    dto.getUkeirekou2_cnt_g1(), dto.getUkeirekou2_cnt_g2(), dto.getUkeirekou2_cnt_g3(),
-                    dto.getUkeirekou2_cnt_g4(), dto.getUkeirekou2_cnt_g5(), dto.getUkeirekou2_cnt_g6()
-            };
-
-            // 受入校①
-            dto.setAnbun_rate_this_year(this.calcAnbunRateThisYear(ukeireCnts, shiteiCnts, ukeireCnts, ukeire2Cnts));
-            dto.setAnbun_rate_avg_3year(this.calcAnbunRateAvg(
-                    dto.getAnbun_rate_this_year(),
-                    dto.getAnbun_rate_1_year_ago(),
-                    dto.getAnbun_rate_2_year_ago()
-            ));
-
-            // 受入校②（受入校が2校の区域のみ）
-            if( this.hasUkeirekou2(dto) ){
-                dto.setAnbun2_rate_this_year(this.calcAnbunRateThisYear(ukeire2Cnts, shiteiCnts, ukeireCnts, ukeire2Cnts));
-                dto.setAnbun2_rate_avg_3year(this.calcAnbunRateAvg(
-                        dto.getAnbun2_rate_this_year(),
-                        dto.getAnbun2_rate_1_year_ago(),
-                        dto.getAnbun2_rate_2_year_ago()
-                ));
-            }
+        int[] anbunCnts  = new int[shiteiCnts.length]; // 受入校①への按分人数
+        int[] anbun2Cnts = new int[shiteiCnts.length]; // 受入校②への按分人数
+        int[] resultCnts = new int[shiteiCnts.length]; // 按分後の人数
+        for( int i = 0; i < shiteiCnts.length; i++ ){
+            int shiteiCnt = shiteiCnts[i] == null ? 0 : shiteiCnts[i];
+            anbunCnts[i]  = this.calcAnbunCountAge(shiteiCnt, dto.getAnbun_rate());
+            anbun2Cnts[i] = Math.min(this.calcAnbunCountAge(shiteiCnt, dto.getAnbun2_rate()), shiteiCnt - anbunCnts[i]);
+            resultCnts[i] = shiteiCnt - anbunCnts[i] - anbun2Cnts[i];
         }
 
-        return anbunList;
+        dto.setAnbun_count_age_0(anbunCnts[0]);
+        dto.setAnbun_count_age_1(anbunCnts[1]);
+        dto.setAnbun_count_age_2(anbunCnts[2]);
+        dto.setAnbun_count_age_3(anbunCnts[3]);
+        dto.setAnbun_count_age_4(anbunCnts[4]);
+        dto.setAnbun_count_age_5(anbunCnts[5]);
+        dto.setAnbun_count_total(this.sum(anbunCnts));
+
+        dto.setAnbun2_count_age_0(anbun2Cnts[0]);
+        dto.setAnbun2_count_age_1(anbun2Cnts[1]);
+        dto.setAnbun2_count_age_2(anbun2Cnts[2]);
+        dto.setAnbun2_count_age_3(anbun2Cnts[3]);
+        dto.setAnbun2_count_age_4(anbun2Cnts[4]);
+        dto.setAnbun2_count_age_5(anbun2Cnts[5]);
+        dto.setAnbun2_count_total(this.sum(anbun2Cnts));
+
+        dto.setResult_count_age_0(resultCnts[0]);
+        dto.setResult_count_age_1(resultCnts[1]);
+        dto.setResult_count_age_2(resultCnts[2]);
+        dto.setResult_count_age_3(resultCnts[3]);
+        dto.setResult_count_age_4(resultCnts[4]);
+        dto.setResult_count_age_5(resultCnts[5]);
+        dto.setResult_count_total(this.sum(resultCnts));
     }
 
     /**
-     * 学校マスタ未登録（教育委員会コード・国指定コードのいずれかが未設定）か判定
+     * 1年齢分の按分人数を計算（小数第1位で四捨五入）
+     * ※按分率がnullの場合は0人
      */
-    private boolean isNoSchoolMaster(String schoolCodePre, String schoolCodeGov) {
-        return EmptyUtil.isEmpty(schoolCodePre) || EmptyUtil.isEmpty(schoolCodeGov);
-    }
+    private int calcAnbunCountAge(int shiteiCnt, BigDecimal anbunRate) {
 
-    /**
-     * 受入校②がある（1つの特調区域に受入校が2校ある）か判定
-     */
-    private boolean hasUkeirekou2(InfantAnbunDetailDto dto) {
-        return EmptyUtil.isNotEmpty(dto.getUkeirekou2_code());
-    }
-
-    /**
-     * 当年按分率を計算
-     * 学年ごとに「対象の受入校の人数 /（指定校 + 受入校① + 受入校② の人数）」を求め、その平均を当年按分率とする
-     * ※受入校が1校の場合は、受入校②の人数を0人として計算する（= 受入校の人数 /（指定校 + 受入校の人数））
-     * ※全校0人の学年は平均の対象から除外する
-     * ※全学年が対象外の場合はnull
-     * @param targetCnts 按分率を求める受入校の学年別人数（1年生～6年生）
-     * @param allCnts    分母となる全校（指定校・受入校①・受入校②）の学年別人数（1年生～6年生）
-     */
-    private BigDecimal calcAnbunRateThisYear(Integer[] targetCnts, Integer[]... allCnts) {
-
-        BigDecimal[] gradeRates = new BigDecimal[targetCnts.length]; // 学年別按分率（対象外の学年はnull）
-        for( int i = 0; i < targetCnts.length; i++ ){
-            int targetCnt = this.nullToZero(targetCnts[i]);
-
-            // 分母：全校の人数
-            int totalCnt = 0;
-            for( Integer[] cnts : allCnts ){
-                totalCnt += this.nullToZero(cnts[i]);
-            }
-
-            // 全校0人の学年は対象外
-            if( totalCnt == 0 ){
-                continue;
-            }
-
-            gradeRates[i] = BigDecimal.valueOf(targetCnt)
-                    .divide(BigDecimal.valueOf(totalCnt), ANBUN_RATE_CALC_SCALE, RoundingMode.HALF_UP);
+        if( anbunRate == null ){
+            return 0;
         }
 
-        return this.calcAnbunRateAvg(gradeRates);
+        return BigDecimal.valueOf(shiteiCnt)
+                .multiply(anbunRate)
+                .setScale(0, RoundingMode.HALF_UP)
+                .intValue();
     }
 
     /**
-     * 人数がnullの場合は0人とする
+     * 合計人数
      */
-    private int nullToZero(Integer cnt) {
-        return cnt == null ? 0 : cnt;
+    private int sum(int[] cnts) {
+        int total = 0;
+        for( int cnt : cnts ){
+            total += cnt;
+        }
+        return total;
     }
 
     /**
-     * 按分率の平均を計算（小数第3位で四捨五入）
-     * ※nullの値は平均の対象から除外する（データがある値だけで平均）
-     * ※すべてnullの場合はnull
+     * 印刷
+     * @param reqInfo
+     * @param userInfoToken
+     * @return
+     * @throws IOException
      */
-    private BigDecimal calcAnbunRateAvg(BigDecimal... rates) {
+    public CommonResponse printExcel(HttpServletResponse response, CommonRequestBaseDto reqInfo, UserInfoToken userInfoToken) throws Throwable {
 
-        List<BigDecimal> targetRates = Arrays.stream(rates)
-                .filter(Objects::nonNull)
-                .toList();
+        Integer reqPageSize = reqInfo.getPage_size();
+        boolean isPaging = reqPageSize != null && reqPageSize > 0;
 
-        if( targetRates.isEmpty() ){
-            return null;
+        if(isPaging ){
+            // 改ページ設定
+            int reqCurrentPage = reqInfo.getCurrent_page() == null ? 1 : reqInfo.getCurrent_page();
+            PageHelper.startPage(reqCurrentPage, reqPageSize);
         }
 
-        BigDecimal sum = targetRates.stream().reduce(BigDecimal.ZERO, BigDecimal::add);
-        return sum.divide(BigDecimal.valueOf(targetRates.size()), ANBUN_RATE_SCALE, RoundingMode.HALF_UP);
+        // 2次集計結果（集計実行時に保存したもの）
+        List<InfantSummary_2_DetailDto> entList = this.sqlS2.selectList_S2_result(reqInfo.getYear(), SCHOOL_KBN_ELEM);
+
+        Resource resource = new ClassPathResource(PRINT_TEMPLATE_FILE_NM);
+
+        String saveDir = FileEditUtil.getSaveDirTmpPath(reqInfo.getYear(), SAVE_DIR);
+        String tmpDir = saveDir + PRINT_TMP_DIR;
+
+        String tmpPath = tmpDir + "/"
+                + userInfoToken.getUser_id() + "_"
+                + System.currentTimeMillis();
+
+        try (InputStream is = resource.getInputStream();
+             Workbook wb = WorkbookFactory.create(is)) {
+
+            Sheet sheet1 = wb.getSheetAt(0);
+
+            int COL_START = 0;
+            int row = 4;
+
+            for (InfantSummary_2_DetailDto ent : entList) {
+                int col = COL_START;
+                int groupStartRow = row;
+                PoiExcelUtil.setCell(sheet1, row, col++, PRINT_SHITEI_KOU);
+                PoiExcelUtil.setCell(sheet1, row, col++, ent.getShiteikou_nm());
+                PoiExcelUtil.setCell(sheet1, row, col++, ent.getShiteikou_code());
+                PoiExcelUtil.setCell(sheet1, row, col++, ""); //按分前人数のため按分率がnull
+                PoiExcelUtil.setCell(sheet1, row, col++, PRINT_INFANT_COUNT);
+
+                // 按分前人数
+                PoiExcelUtil.setCell(sheet1, row, col++, ent.getShiteikou_count_age_0());
+                PoiExcelUtil.setCell(sheet1, row, col++, ent.getShiteikou_count_age_1());
+                PoiExcelUtil.setCell(sheet1, row, col++, ent.getShiteikou_count_age_2());
+                PoiExcelUtil.setCell(sheet1, row, col++, ent.getShiteikou_count_age_3());
+                PoiExcelUtil.setCell(sheet1, row, col++, ent.getShiteikou_count_age_4());
+                PoiExcelUtil.setCell(sheet1, row, col++, ent.getShiteikou_count_age_5());
+                PoiExcelUtil.setCellWithRightBorder(sheet1, row, col++, ent.getShiteikou_count_total());
+
+                if (!EmptyUtil.isEmpty(ent.getUkeirekou_code())){
+                    row++;
+                    col = COL_START;
+                    PoiExcelUtil.setCell(sheet1, row, col++, PRINT_UKEIRE_KOU_1);
+                    PoiExcelUtil.setCell(sheet1, row, col++, ent.getUkeirekou_nm());
+                    PoiExcelUtil.setCell(sheet1, row, col++, ent.getUkeirekou_code());
+                    PoiExcelUtil.setCell(sheet1, row, col++, ent.getAnbun_rate());
+                    PoiExcelUtil.setCell(sheet1, row, col++, PRINT_INFANT_ANBUN_COUNT);
+
+                    // 按分前人数
+                    PoiExcelUtil.setCell(sheet1, row, col++, ent.getAnbun_count_age_0());
+                    PoiExcelUtil.setCell(sheet1, row, col++, ent.getAnbun_count_age_1());
+                    PoiExcelUtil.setCell(sheet1, row, col++, ent.getAnbun_count_age_2());
+                    PoiExcelUtil.setCell(sheet1, row, col++, ent.getAnbun_count_age_3());
+                    PoiExcelUtil.setCell(sheet1, row, col++, ent.getAnbun_count_age_4());
+                    PoiExcelUtil.setCell(sheet1, row, col++, ent.getAnbun_count_age_5());
+                    PoiExcelUtil.setCellWithRightBorder(sheet1, row, col++, ent.getAnbun_count_total());
+                }
+
+                if (!EmptyUtil.isEmpty(ent.getUkeirekou2_code())){
+                    row++;
+                    col = COL_START;
+                    PoiExcelUtil.setCell(sheet1, row, col++, PRINT_UKEIRE_KOU_2);
+                    PoiExcelUtil.setCell(sheet1, row, col++, ent.getUkeirekou2_nm());
+                    PoiExcelUtil.setCell(sheet1, row, col++, ent.getUkeirekou2_code());
+                    PoiExcelUtil.setCell(sheet1, row, col++, ent.getAnbun2_rate());
+                    PoiExcelUtil.setCell(sheet1, row, col++, PRINT_INFANT_ANBUN_COUNT);
+
+                    // 按分前人数
+                    PoiExcelUtil.setCell(sheet1, row, col++, ent.getAnbun2_count_age_0());
+                    PoiExcelUtil.setCell(sheet1, row, col++, ent.getAnbun2_count_age_1());
+                    PoiExcelUtil.setCell(sheet1, row, col++, ent.getAnbun2_count_age_2());
+                    PoiExcelUtil.setCell(sheet1, row, col++, ent.getAnbun2_count_age_3());
+                    PoiExcelUtil.setCell(sheet1, row, col++, ent.getAnbun2_count_age_4());
+                    PoiExcelUtil.setCell(sheet1, row, col++, ent.getAnbun2_count_age_5());
+                    PoiExcelUtil.setCellWithRightBorder(sheet1, row, col++, ent.getAnbun2_count_total());
+                }
+
+                if (!EmptyUtil.isEmpty(ent.getUkeirekou_code()) || !EmptyUtil.isEmpty(ent.getUkeirekou2_code())){
+                    row++;
+                    col = 4;
+                    PoiExcelUtil.setCell(sheet1, row, col++, PRINT_AFTER_ANBUN_SHITEIKOU_INFANT_COUNT);
+
+                    // 按分前人数
+                    PoiExcelUtil.setCell(sheet1, row, col++, ent.getResult_count_age_0());
+                    PoiExcelUtil.setCell(sheet1, row, col++, ent.getResult_count_age_1());
+                    PoiExcelUtil.setCell(sheet1, row, col++, ent.getResult_count_age_2());
+                    PoiExcelUtil.setCell(sheet1, row, col++, ent.getResult_count_age_3());
+                    PoiExcelUtil.setCell(sheet1, row, col++, ent.getResult_count_age_4());
+                    PoiExcelUtil.setCell(sheet1, row, col++, ent.getResult_count_age_5());
+                    PoiExcelUtil.setCellWithRightBorder(sheet1, row, col++, ent.getResult_count_total());
+                }
+
+                // グループ内の最終行だけに下罫線を付ける
+                PoiExcelUtil.setCellBottomBorder(
+                        sheet1,
+                        groupStartRow,
+                        row,
+                        COL_START,
+                        COL_START + (col-1));
+
+                row++;
+            }
+
+            //出力先なければ作ります
+            FileEditUtil.createFolders(tmpDir);
+
+            //---- Excelファイルに出力する ---
+            try (FileOutputStream os = new FileOutputStream(tmpPath)) {
+                PoiExcelUtil.setWorkbookPropertyYceStandard(wb);
+                wb.write(os);
+            } catch (Exception e) {
+                e.printStackTrace();
+                throw new CommonException(commonResponseFactory.create(MessageCode.E_FAIL_EXCEL_CREATE));
+            }
+
+        } catch (Exception e) {
+            e.printStackTrace();
+            throw new CommonException(commonResponseFactory.create(MessageCode.E_FAIL_EXCEL_CREATE));
+        }
+
+        if (!FileEditUtil.isFile(tmpPath) || !resource.exists()) {
+            throw new CommonException(commonResponseFactory.create(MessageCode.NO_DOWNLOAD_FILE));
+        }
+
+        // 生成したエクセルファイルをダウンロード
+        try {
+
+            FileEditUtil.downloadFileInputStream(response, tmpPath, PRINT_OUTPUT_FILE_NM);
+
+        } finally {
+            FileEditUtil.deleteFile(tmpPath);
+        }
+
+        return commonResponseFactory.success();
     }
 }
-
 
 
 
 <?xml version="1.0" encoding="UTF-8" ?>
 <!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
 
-<mapper namespace="com.yce.daoMapper.InfantAnbunMapper">
+<mapper namespace="com.yce.daoMapper.InfantSummary_2_Mapper">
 
     <!--
-        按分率 自動集計結果リスト
-        学籍DB（小学生）と学区域情報を突合し、「指定校：受入校」ごとの学年別人数を集計する
-        ・学籍DBの shiteikou_code は「通っている学校」のため、住所を学区域情報の特調区域（tokucho_kbn = '1'）と突合し、
-          通っている学校 = 指定校(shiteikou_code_1) → 指定校の人数、= 受入校①(tokucho_kou_code_1) → 受入校①の人数、
-          = 受入校②(tokucho_kou_code_2) → 受入校②の人数 とする
-        ・同じ「指定校：受入校①：受入校②」の特調区域が複数ある場合は1行に集約する
-          ※受入校が1校の区域（受入校②なし）と2校の区域は、受入校①が同じでも別の行になる
-        ・学校名、教育委員会コードは学校マスタから取得し、学校別按分率設定から過去3年分の採用按分率を取得する
-        ※当年按分率・直近3年平均按分率はService側で計算する
+        2次集計 集計用リスト（集計実行時に使用。結果は infant_summaries_s2 へ保存する）
+        1次集計結果（infant_summaries_s1）を「指定校：受入校①：受入校②」ごとに集計し、受入校①②への採用按分率を取得する
+        ・特調区域（tokucho_kbn = '1'）の住所は「指定校(shiteikou_code_1)：受入校①(tokucho_kou_code_1)：受入校②(tokucho_kou_code_2)」で1行に集約する
+          ※受入校が1校の区域は、受入校②をnullとする（受入校①が同じでも、受入校が2校の区域とは別の行になる）
+        ・特調区域でない住所は、受入校①②をnullとして「指定校：（受入なし）」で1行に集約する
+        ・たすき掛け（A校→B校、B校→A校）の場合は、それぞれ別の行になる
+        ・学校名、教育委員会コード（PRE）は学校マスタから取得し、PREを元に学校別按分率設定（対象年度）の採用按分率を取得する
+        ※按分人数・按分後人数はService側で計算する
+        ■テーブル別名
+          r ：infant_summaries_s1（1次集計結果）
+          t ：上記の集計結果
+          s1：学校マスタ（指定校）、s2：学校マスタ（受入校①）、s3：学校マスタ（受入校②）
+          a ：学校別按分率設定（対象年度の採用按分率）
     -->
-    <select id="selectListAnbunAuto" resultType="com.yce.dto.infant.InfantAnbunDetailDto">
+    <select id="selectList_S2_calc" resultType="com.yce.dto.infant.InfantSummary_2_DetailDto">
         SELECT
              t.shiteikou_code
             ,s1.school_nm AS shiteikou_nm
-            ,t.shiteikou_cnt_g1
-            ,t.shiteikou_cnt_g2
-            ,t.shiteikou_cnt_g3
-            ,t.shiteikou_cnt_g4
-            ,t.shiteikou_cnt_g5
-            ,t.shiteikou_cnt_g6
-            ,t.shiteikou_cnt_g1 + t.shiteikou_cnt_g2 + t.shiteikou_cnt_g3
-                + t.shiteikou_cnt_g4 + t.shiteikou_cnt_g5 + t.shiteikou_cnt_g6 AS shiteikou_cnt_total
             ,t.ukeirekou_code
             ,s2.school_nm AS ukeirekou_nm
-            ,t.ukeirekou_cnt_g1
-            ,t.ukeirekou_cnt_g2
-            ,t.ukeirekou_cnt_g3
-            ,t.ukeirekou_cnt_g4
-            ,t.ukeirekou_cnt_g5
-            ,t.ukeirekou_cnt_g6
-            ,t.ukeirekou_cnt_g1 + t.ukeirekou_cnt_g2 + t.ukeirekou_cnt_g3
-                + t.ukeirekou_cnt_g4 + t.ukeirekou_cnt_g5 + t.ukeirekou_cnt_g6 AS ukeirekou_cnt_total
             ,t.ukeirekou2_code
             ,s3.school_nm AS ukeirekou2_nm
-            ,t.ukeirekou2_cnt_g1
-            ,t.ukeirekou2_cnt_g2
-            ,t.ukeirekou2_cnt_g3
-            ,t.ukeirekou2_cnt_g4
-            ,t.ukeirekou2_cnt_g5
-            ,t.ukeirekou2_cnt_g6
-            ,t.ukeirekou2_cnt_g1 + t.ukeirekou2_cnt_g2 + t.ukeirekou2_cnt_g3
-                + t.ukeirekou2_cnt_g4 + t.ukeirekou2_cnt_g5 + t.ukeirekou2_cnt_g6 AS ukeirekou2_cnt_total  /* 受入校②なしはNULL */
-            ,a.anbun_rate_1_year_ago
-            ,a.anbun_rate_2_year_ago
-            ,a.anbun_rate_3_year_ago
-            ,a.anbun2_rate_1_year_ago
-            ,a.anbun2_rate_2_year_ago
-            ,a.anbun2_rate_3_year_ago
+            ,t.shiteikou_count_age_0
+            ,t.shiteikou_count_age_1
+            ,t.shiteikou_count_age_2
+            ,t.shiteikou_count_age_3
+            ,t.shiteikou_count_age_4
+            ,t.shiteikou_count_age_5
+            ,t.shiteikou_count_age_0 + t.shiteikou_count_age_1 + t.shiteikou_count_age_2
+                + t.shiteikou_count_age_3 + t.shiteikou_count_age_4 + t.shiteikou_count_age_5 AS shiteikou_count_total
+            ,a.anbun_rate
+            ,a.anbun2_rate
         FROM (
-            /* 指定校：受入校①：受入校② ごとの学年別人数 */
+            /* 指定校：受入校①：受入校② ごとの年齢別幼児数 */
             SELECT
-                 sa.year
-                ,sa.shiteikou_code_1   AS shiteikou_code
-                ,sa.tokucho_kou_code_1 AS ukeirekou_code
-                ,NULLIF(sa.tokucho_kou_code_2, '') AS ukeirekou2_code  /* 空文字は受入校②なしとして扱う */
-                /* 指定校の学年別人数 */
-                ,SUM(CASE WHEN g.shiteikou_code = sa.shiteikou_code_1 AND g.grade = 1 THEN 1 ELSE 0 END) AS shiteikou_cnt_g1
-                ,SUM(CASE WHEN g.shiteikou_code = sa.shiteikou_code_1 AND g.grade = 2 THEN 1 ELSE 0 END) AS shiteikou_cnt_g2
-                ,SUM(CASE WHEN g.shiteikou_code = sa.shiteikou_code_1 AND g.grade = 3 THEN 1 ELSE 0 END) AS shiteikou_cnt_g3
-                ,SUM(CASE WHEN g.shiteikou_code = sa.shiteikou_code_1 AND g.grade = 4 THEN 1 ELSE 0 END) AS shiteikou_cnt_g4
-                ,SUM(CASE WHEN g.shiteikou_code = sa.shiteikou_code_1 AND g.grade = 5 THEN 1 ELSE 0 END) AS shiteikou_cnt_g5
-                ,SUM(CASE WHEN g.shiteikou_code = sa.shiteikou_code_1 AND g.grade = 6 THEN 1 ELSE 0 END) AS shiteikou_cnt_g6
-                /* 受入校の学年別人数 */
-                ,SUM(CASE WHEN g.shiteikou_code = sa.tokucho_kou_code_1 AND g.grade = 1 THEN 1 ELSE 0 END) AS ukeirekou_cnt_g1
-                ,SUM(CASE WHEN g.shiteikou_code = sa.tokucho_kou_code_1 AND g.grade = 2 THEN 1 ELSE 0 END) AS ukeirekou_cnt_g2
-                ,SUM(CASE WHEN g.shiteikou_code = sa.tokucho_kou_code_1 AND g.grade = 3 THEN 1 ELSE 0 END) AS ukeirekou_cnt_g3
-                ,SUM(CASE WHEN g.shiteikou_code = sa.tokucho_kou_code_1 AND g.grade = 4 THEN 1 ELSE 0 END) AS ukeirekou_cnt_g4
-                ,SUM(CASE WHEN g.shiteikou_code = sa.tokucho_kou_code_1 AND g.grade = 5 THEN 1 ELSE 0 END) AS ukeirekou_cnt_g5
-                ,SUM(CASE WHEN g.shiteikou_code = sa.tokucho_kou_code_1 AND g.grade = 6 THEN 1 ELSE 0 END) AS ukeirekou_cnt_g6
-                /* 受入校②の学年別人数（受入校②なしの場合はNULL） */
-                ,IF(NULLIF(sa.tokucho_kou_code_2, '') IS NULL, NULL, SUM(CASE WHEN g.shiteikou_code = sa.tokucho_kou_code_2 AND g.grade = 1 THEN 1 ELSE 0 END)) AS ukeirekou2_cnt_g1
-                ,IF(NULLIF(sa.tokucho_kou_code_2, '') IS NULL, NULL, SUM(CASE WHEN g.shiteikou_code = sa.tokucho_kou_code_2 AND g.grade = 2 THEN 1 ELSE 0 END)) AS ukeirekou2_cnt_g2
-                ,IF(NULLIF(sa.tokucho_kou_code_2, '') IS NULL, NULL, SUM(CASE WHEN g.shiteikou_code = sa.tokucho_kou_code_2 AND g.grade = 3 THEN 1 ELSE 0 END)) AS ukeirekou2_cnt_g3
-                ,IF(NULLIF(sa.tokucho_kou_code_2, '') IS NULL, NULL, SUM(CASE WHEN g.shiteikou_code = sa.tokucho_kou_code_2 AND g.grade = 4 THEN 1 ELSE 0 END)) AS ukeirekou2_cnt_g4
-                ,IF(NULLIF(sa.tokucho_kou_code_2, '') IS NULL, NULL, SUM(CASE WHEN g.shiteikou_code = sa.tokucho_kou_code_2 AND g.grade = 5 THEN 1 ELSE 0 END)) AS ukeirekou2_cnt_g5
-                ,IF(NULLIF(sa.tokucho_kou_code_2, '') IS NULL, NULL, SUM(CASE WHEN g.shiteikou_code = sa.tokucho_kou_code_2 AND g.grade = 6 THEN 1 ELSE 0 END)) AS ukeirekou2_cnt_g6
+                 r.year
+                ,r.shiteikou_code AS shiteikou_code
+                ,CASE WHEN r.tokucho_kbn = '1' THEN r.tokucho_kou_code_1 END AS ukeirekou_code
+                ,CASE WHEN r.tokucho_kbn = '1' THEN NULLIF(r.tokucho_kou_code_2, '') END AS ukeirekou2_code  /* 空文字は受入校②なしとして扱う */
+                ,SUM(IFNULL(r.count_age_0, 0)) AS shiteikou_count_age_0
+                ,SUM(IFNULL(r.count_age_1, 0)) AS shiteikou_count_age_1
+                ,SUM(IFNULL(r.count_age_2, 0)) AS shiteikou_count_age_2
+                ,SUM(IFNULL(r.count_age_3, 0)) AS shiteikou_count_age_3
+                ,SUM(IFNULL(r.count_age_4, 0)) AS shiteikou_count_age_4
+                ,SUM(IFNULL(r.count_age_5, 0)) AS shiteikou_count_age_5
             FROM
-                school_area_info_data AS sa
-            LEFT JOIN gakuseki_db_data AS g
-                ON  g.year         = sa.year
-                AND g.gakuseki_kbn = #{gakuseki_kbn}   /* 小学生 */
-                AND g.ward_code    = sa.ward_code
-                AND g.town_code    = sa.town_code
-                AND g.aza_code     = sa.aza_code
-                AND CONCAT(g.banchi_code_1, g.banchi_code_2, g.banchi_code_3, g.banchi_code_4)
-                    BETWEEN sa.banchi_code_from_fix AND sa.banchi_code_to_fix
-                AND g.shiteikou_code IN (sa.shiteikou_code_1, sa.tokucho_kou_code_1, sa.tokucho_kou_code_2)  /* 指定校 or 受入校①② に通う児童のみ */
-                AND IFNULL(g.area_kbn, '') != '不'     /* 区域区分「不」は除外 */
+                infant_summaries_s1 AS r
             WHERE 1 = 1
-                AND sa.year        = #{year}
-                AND sa.tokucho_kbn = '1'               /* 特調区域のみ */
+                AND r.year = #{year}
             GROUP BY
-                 sa.year
-                ,sa.shiteikou_code_1
-                ,sa.tokucho_kou_code_1
-                ,NULLIF(sa.tokucho_kou_code_2, '')
+                 r.year
+                ,r.shiteikou_code
+                ,CASE WHEN r.tokucho_kbn = '1' THEN r.tokucho_kou_code_1 END
+                ,CASE WHEN r.tokucho_kbn = '1' THEN NULLIF(r.tokucho_kou_code_2, '') END
         ) AS t
 
-        /* 学校コード（指定校用） */
+        /* 指定校の学校名・教育委員会コード（按分率登録と共通） */
         LEFT JOIN (
-            <include refid="sqlSchoolCodeMaster" />
+            <include refid="com.yce.daoMapper.InfantAnbunMapper.sqlSchoolCodeMaster" />
         ) AS s1
             ON  s1.year        = t.year
             AND s1.school_code = t.shiteikou_code
 
-        /* 学校コード（受入校①用） */
+        /* 受入校①の学校名・教育委員会コード（按分率登録と共通） */
         LEFT JOIN (
-            <include refid="sqlSchoolCodeMaster" />
+            <include refid="com.yce.daoMapper.InfantAnbunMapper.sqlSchoolCodeMaster" />
         ) AS s2
             ON  s2.year        = t.year
             AND s2.school_code = t.ukeirekou_code
 
-        /* 学校コード（受入校②用） */
+        /* 受入校②の学校名・教育委員会コード（按分率登録と共通） */
         LEFT JOIN (
-            <include refid="sqlSchoolCodeMaster" />
+            <include refid="com.yce.daoMapper.InfantAnbunMapper.sqlSchoolCodeMaster" />
         ) AS s3
             ON  s3.year        = t.year
             AND s3.school_code = t.ukeirekou2_code
 
-        /* 過去3年分の採用按分率（学校別按分率設定） */
+        /* 対象年度の採用按分率（学校別按分率設定） */
         LEFT JOIN (
-            <include refid="sqlPastAnbunRate" />
+            <include refid="sqlFixAnbunRate" />
         ) AS a
-            ON  a.shitei_school_code  =   s1.school_code
+            ON  a.shitei_school_code =   s1.school_code
             AND a.ukeire_school_code  =   s2.school_code
             <![CDATA[ AND a.ukeire2_school_code <=> s3.school_code ]]>  /*受入校②なし（NULL）同士も一致させる */
             /* 受入校②が学校マスタ未登録（s3がNULL）の場合に、受入校1校の組み合わせと一致させないため */
@@ -469,197 +512,198 @@ public class InfantAnbunService {
 
         ORDER BY
              t.shiteikou_code
-            ,t.ukeirekou_code
+            ,t.ukeirekou_code    /* 受入なし（null）は指定校の先頭行 */
             ,t.ukeirekou2_code   /* 受入校②なし（null）が先頭 */
     </select>
 
     <!--
-        按分率 登録済みリスト
-        按分率登録で登録した学校別按分率設定（対象年度）を取得する
-        ・当年按分率 = 採用按分率（fix_anbun_rate）、直近3年平均按分率 = 登録時点の3年平均（ave_3year_anbun_rate）
-          受入校②も同様（fix_anbun_rate_2、ave_3year_anbun_rate_2）
-        ・学校コード（5桁）・学校名は、登録済みの教育委員会コード（PRE）で学校マスタから取得する
-        ・過去3年分の採用按分率は、自動集計結果リストと同じく学校別按分率設定から取得する
+        2次集計結果リスト（集計実行で保存した infant_summaries_s2）
+        ・受入校①②の学校コードは「空文字＝受入なし」で保存しているため、nullに戻して返す
+        ・学校名は学校マスタから取得する
+        ■テーブル別名
+          r ：infant_summaries_s2（2次集計結果）
+          s1：学校マスタ（指定校）、s2：学校マスタ（受入校①）、s3：学校マスタ（受入校②）
     -->
-    <select id="selectListAnbunRegistered" resultType="com.yce.dto.infant.InfantAnbunDetailDto">
+    <select id="selectList_S2_result" resultType="com.yce.dto.infant.InfantSummary_2_DetailDto">
         SELECT
-             s1.school_code             AS shiteikou_code
-            ,s1.school_nm               AS shiteikou_nm
-            ,st.shitei_count_grade_1    AS shiteikou_cnt_g1
-            ,st.shitei_count_grade_2    AS shiteikou_cnt_g2
-            ,st.shitei_count_grade_3    AS shiteikou_cnt_g3
-            ,st.shitei_count_grade_4    AS shiteikou_cnt_g4
-            ,st.shitei_count_grade_5    AS shiteikou_cnt_g5
-            ,st.shitei_count_grade_6    AS shiteikou_cnt_g6
-            ,st.shitei_count_total      AS shiteikou_cnt_total
-            ,s2.school_code             AS ukeirekou_code
-            ,s2.school_nm               AS ukeirekou_nm
-            ,st.ukeire_count_grade_1    AS ukeirekou_cnt_g1
-            ,st.ukeire_count_grade_2    AS ukeirekou_cnt_g2
-            ,st.ukeire_count_grade_3    AS ukeirekou_cnt_g3
-            ,st.ukeire_count_grade_4    AS ukeirekou_cnt_g4
-            ,st.ukeire_count_grade_5    AS ukeirekou_cnt_g5
-            ,st.ukeire_count_grade_6    AS ukeirekou_cnt_g6
-            ,st.ukeire_count_total      AS ukeirekou_cnt_total
-            ,s3.school_code             AS ukeirekou2_code
-            ,s3.school_nm               AS ukeirekou2_nm
-            ,st.ukeire2_count_grade_1   AS ukeirekou2_cnt_g1
-            ,st.ukeire2_count_grade_2   AS ukeirekou2_cnt_g2
-            ,st.ukeire2_count_grade_3   AS ukeirekou2_cnt_g3
-            ,st.ukeire2_count_grade_4   AS ukeirekou2_cnt_g4
-            ,st.ukeire2_count_grade_5   AS ukeirekou2_cnt_g5
-            ,st.ukeire2_count_grade_6   AS ukeirekou2_cnt_g6
-            ,st.ukeire2_count_total     AS ukeirekou2_cnt_total
-            ,st.fix_anbun_rate          AS anbun_rate_this_year
-            ,st.ave_3year_anbun_rate    AS anbun_rate_avg_3year
-            ,a.anbun_rate_1_year_ago
-            ,a.anbun_rate_2_year_ago
-            ,a.anbun_rate_3_year_ago
-            ,st.fix_anbun_rate_2        AS anbun2_rate_this_year
-            ,st.ave_3year_anbun_rate_2  AS anbun2_rate_avg_3year
-            ,a.anbun2_rate_1_year_ago
-            ,a.anbun2_rate_2_year_ago
-            ,a.anbun2_rate_3_year_ago
+             r.shiteikou_code
+            ,s1.school_nm AS shiteikou_nm
+            ,NULLIF(r.ukeirekou_code, '')  AS ukeirekou_code
+            ,s2.school_nm AS ukeirekou_nm
+            ,NULLIF(r.ukeirekou2_code, '') AS ukeirekou2_code
+            ,s3.school_nm AS ukeirekou2_nm
+            ,r.shiteikou_count_age_0
+            ,r.shiteikou_count_age_1
+            ,r.shiteikou_count_age_2
+            ,r.shiteikou_count_age_3
+            ,r.shiteikou_count_age_4
+            ,r.shiteikou_count_age_5
+            ,r.shiteikou_count_age_total AS shiteikou_count_total
+            ,r.anbun_rate
+            ,r.anbun_count_age_0
+            ,r.anbun_count_age_1
+            ,r.anbun_count_age_2
+            ,r.anbun_count_age_3
+            ,r.anbun_count_age_4
+            ,r.anbun_count_age_5
+            ,r.anbun_count_age_total     AS anbun_count_total
+            ,r.anbun2_rate
+            ,r.anbun2_count_age_0
+            ,r.anbun2_count_age_1
+            ,r.anbun2_count_age_2
+            ,r.anbun2_count_age_3
+            ,r.anbun2_count_age_4
+            ,r.anbun2_count_age_5
+            ,r.anbun2_count_age_total    AS anbun2_count_total
+            ,r.result_count_age_0
+            ,r.result_count_age_1
+            ,r.result_count_age_2
+            ,r.result_count_age_3
+            ,r.result_count_age_4
+            ,r.result_count_age_5
+            ,r.result_count_age_total    AS result_count_total
         FROM
-            infant_anbun_setting AS st
+            infant_summaries_s2 AS r
 
-        /* 指定校の学校コード（5桁）・学校名 */
+        /* 指定校の学校名（按分率登録と共通） */
         LEFT JOIN (
-            <include refid="sqlSchoolCodeMasterByPre" />
+            <include refid="com.yce.daoMapper.InfantAnbunMapper.sqlSchoolCodeMaster" />
         ) AS s1
-            ON  s1.year            = st.year
-            AND s1.school_code = st.shitei_school_code
+            ON  s1.year        = r.year
+            AND s1.school_code = r.shiteikou_code
 
-        /* 受入校の学校コード（5桁）・学校名 */
+        /* 受入校①の学校名（按分率登録と共通） */
         LEFT JOIN (
-            <include refid="sqlSchoolCodeMasterByPre" />
+            <include refid="com.yce.daoMapper.InfantAnbunMapper.sqlSchoolCodeMaster" />
         ) AS s2
-            ON  s2.year            = st.year
-            AND s2.school_code = st.ukeire_school_code
+            ON  s2.year        = r.year
+            AND s2.school_code = r.ukeirekou_code
 
-        /* 受入校②の学校コード（5桁）・学校名 */
+        /* 受入校②の学校名（按分率登録と共通） */
         LEFT JOIN (
-            <include refid="sqlSchoolCodeMasterByPre" />
+            <include refid="com.yce.daoMapper.InfantAnbunMapper.sqlSchoolCodeMaster" />
         ) AS s3
-            ON  s3.year            = st.year
-            AND s3.school_code = st.ukeire2_school_code
-
-        /* 過去3年分の採用按分率（学校別按分率設定） */
-        LEFT JOIN (
-            <include refid="sqlPastAnbunRate" />
-        ) AS a
-            ON  a.shitei_school_code  =   st.shitei_school_code
-            AND a.ukeire_school_code  =   st.ukeire_school_code
-            <![CDATA[ AND a.ukeire2_school_code <=> st.ukeire2_school_code ]]>  /*受入校②なし（NULL）同士も一致させる */
+            ON  s3.year        = r.year
+            AND s3.school_code = r.ukeirekou2_code
 
         WHERE
-            st.year = #{year}
+            r.year = #{year}
 
         ORDER BY
-             shiteikou_code
-            ,ukeirekou_code
-            ,ukeirekou2_code   /* 受入校②なし（null）が先頭 */
+             r.shiteikou_code
+            ,r.ukeirekou_code    /* 受入なし（空文字）は指定校の先頭行 */
+            ,r.ukeirekou2_code   /* 受入校②なし（空文字）が先頭 */
     </select>
 
-    <!-- 学校別按分率設定 対象年度のデータを削除（登録時の洗替用） -->
-    <delete id="deleteAnbunSetting">
+    <!-- 集計表2次テーブル 対象年度のデータを削除（集計実行時の洗替用） -->
+    <delete id="deleteSummary_2">
         DELETE FROM
-            infant_anbun_setting
+            infant_summaries_s2
         WHERE
             year = #{year}
     </delete>
 
-    <!-- 学校別按分率設定 バルクインサート -->
-    <insert id="insertListAnbunSetting">
-        INSERT INTO infant_anbun_setting
+    <!--
+        集計表2次テーブル バルクインサート
+        ※受入校①②の学校コードは主キーのためNULLにできない。受入なしの場合は空文字で保存する
+    -->
+    <insert id="insertSummary_2">
+        INSERT INTO infant_summaries_s2
         (
-             infant_anbun_setting_id
-            ,year
-            ,shitei_school_code
-            ,ukeire_school_code
-            ,fix_anbun_rate
-            ,ave_3year_anbun_rate
-            ,shitei_count_grade_1
-            ,shitei_count_grade_2
-            ,shitei_count_grade_3
-            ,shitei_count_grade_4
-            ,shitei_count_grade_5
-            ,shitei_count_grade_6
-            ,shitei_count_total
-            ,ukeire_count_grade_1
-            ,ukeire_count_grade_2
-            ,ukeire_count_grade_3
-            ,ukeire_count_grade_4
-            ,ukeire_count_grade_5
-            ,ukeire_count_grade_6
-            ,ukeire_count_total
-            ,ukeire2_school_code
-            ,fix_anbun_rate_2
-            ,ave_3year_anbun_rate_2
-            ,ukeire2_count_grade_1
-            ,ukeire2_count_grade_2
-            ,ukeire2_count_grade_3
-            ,ukeire2_count_grade_4
-            ,ukeire2_count_grade_5
-            ,ukeire2_count_grade_6
-            ,ukeire2_count_total
+             year
+            ,shiteikou_code
+            ,shiteikou_count_age_0
+            ,shiteikou_count_age_1
+            ,shiteikou_count_age_2
+            ,shiteikou_count_age_3
+            ,shiteikou_count_age_4
+            ,shiteikou_count_age_5
+            ,shiteikou_count_age_total
+            ,anbun_rate
+            ,ukeirekou_code
+            ,anbun_count_age_0
+            ,anbun_count_age_1
+            ,anbun_count_age_2
+            ,anbun_count_age_3
+            ,anbun_count_age_4
+            ,anbun_count_age_5
+            ,anbun_count_age_total
+            ,ukeirekou2_code
+            ,anbun2_rate
+            ,anbun2_count_age_0
+            ,anbun2_count_age_1
+            ,anbun2_count_age_2
+            ,anbun2_count_age_3
+            ,anbun2_count_age_4
+            ,anbun2_count_age_5
+            ,anbun2_count_age_total
+            ,result_count_age_0
+            ,result_count_age_1
+            ,result_count_age_2
+            ,result_count_age_3
+            ,result_count_age_4
+            ,result_count_age_5
+            ,result_count_age_total
         )
         VALUES
         <foreach collection="dataList" item="data" separator="," >
             (
-             UUID()
-            ,#{year}
+             #{year}
             ,#{data.shiteikou_code}
-            ,#{data.ukeirekou_code}
-            ,#{data.anbun_rate_this_year}   /* 採用按分率 = 当年按分率 */
-            ,#{data.anbun_rate_avg_3year}
-            ,#{data.shiteikou_cnt_g1}
-            ,#{data.shiteikou_cnt_g2}
-            ,#{data.shiteikou_cnt_g3}
-            ,#{data.shiteikou_cnt_g4}
-            ,#{data.shiteikou_cnt_g5}
-            ,#{data.shiteikou_cnt_g6}
-            ,#{data.shiteikou_cnt_total}
-            ,#{data.ukeirekou_cnt_g1}
-            ,#{data.ukeirekou_cnt_g2}
-            ,#{data.ukeirekou_cnt_g3}
-            ,#{data.ukeirekou_cnt_g4}
-            ,#{data.ukeirekou_cnt_g5}
-            ,#{data.ukeirekou_cnt_g6}
-            ,#{data.ukeirekou_cnt_total}
-            /* 受入校②（受入校が1校の場合はすべてNULL） */
-            ,#{data.ukeirekou2_code}
-            ,#{data.anbun2_rate_this_year}  /* 採用按分率 = 当年按分率 */
-            ,#{data.anbun2_rate_avg_3year}
-            ,#{data.ukeirekou2_cnt_g1}
-            ,#{data.ukeirekou2_cnt_g2}
-            ,#{data.ukeirekou2_cnt_g3}
-            ,#{data.ukeirekou2_cnt_g4}
-            ,#{data.ukeirekou2_cnt_g5}
-            ,#{data.ukeirekou2_cnt_g6}
-            ,#{data.ukeirekou2_cnt_total}
+            ,#{data.shiteikou_count_age_0}
+            ,#{data.shiteikou_count_age_1}
+            ,#{data.shiteikou_count_age_2}
+            ,#{data.shiteikou_count_age_3}
+            ,#{data.shiteikou_count_age_4}
+            ,#{data.shiteikou_count_age_5}
+            ,#{data.shiteikou_count_total}
+            ,#{data.anbun_rate}
+            ,IFNULL(#{data.ukeirekou_code}, '')    /* 受入なしは空文字 */
+            ,#{data.anbun_count_age_0}
+            ,#{data.anbun_count_age_1}
+            ,#{data.anbun_count_age_2}
+            ,#{data.anbun_count_age_3}
+            ,#{data.anbun_count_age_4}
+            ,#{data.anbun_count_age_5}
+            ,#{data.anbun_count_total}
+            ,IFNULL(#{data.ukeirekou2_code}, '')   /* 受入校②なしは空文字 */
+            ,#{data.anbun2_rate}
+            ,#{data.anbun2_count_age_0}
+            ,#{data.anbun2_count_age_1}
+            ,#{data.anbun2_count_age_2}
+            ,#{data.anbun2_count_age_3}
+            ,#{data.anbun2_count_age_4}
+            ,#{data.anbun2_count_age_5}
+            ,#{data.anbun2_count_total}
+            ,#{data.result_count_age_0}
+            ,#{data.result_count_age_1}
+            ,#{data.result_count_age_2}
+            ,#{data.result_count_age_3}
+            ,#{data.result_count_age_4}
+            ,#{data.result_count_age_5}
+            ,#{data.result_count_total}
             )
         </foreach>
     </insert>
 
-    <!-- 按分率登録 実行情報取得 -->
-    <select id="selectOneAnbunSettingInfo" resultType="com.yce.entities.InfantAnbunSettingInfoEntity">
+    <!-- 2次集計 実行情報取得 -->
+    <select id="selectOne_S2_ExecuteInfo" resultType="com.yce.entities.InfantS2Entity">
         SELECT
              year
             ,update_user_id
             ,update_user_nm
             ,update_date
         FROM
-            infant_anbun_setting_info
+            infant_summaries_s2_info
         WHERE 1 = 1
             AND year = #{year}
         LIMIT 1
     </select>
 
-    <!-- 按分率登録 実行情報 登録/更新 -->
-    <insert id="updateInsertAnbunSettingInfo">
+    <!-- 2次集計 実行情報 登録/更新 -->
+    <insert id="updateInsert_S2_ExecuteInfo">
         INSERT INTO
-            infant_anbun_setting_info
+            infant_summaries_s2_info
         (
              year
             ,regist_user_id
@@ -688,68 +732,26 @@ public class InfantAnbunService {
             ,update_event_id = VALUES(update_event_id)
     </insert>
 
-    <sql id="sqlPastAnbunRate">
+    <sql id="sqlFixAnbunRate">
         <!--
-        過去3年分（対象年度の1年前～3年前）の採用按分率
+        対象年度の採用按分率
         「指定校：受入校①：受入校②」（教育委員会コード）ごとに1行（受入校1校の場合、受入校②はNULL）
-        ※同じ年度・組み合わせが複数行あっても1行に集約されるように集計関数で取得
+        ※同じ組み合わせが複数行あっても1行に集約されるように集計関数で取得（人数が倍にならないように）
         -->
         SELECT
              shitei_school_code
             ,ukeire_school_code
             ,ukeire2_school_code
-            ,MAX(CASE WHEN year = #{year} - 1 THEN fix_anbun_rate END) AS anbun_rate_1_year_ago
-            ,MAX(CASE WHEN year = #{year} - 2 THEN fix_anbun_rate END) AS anbun_rate_2_year_ago
-            ,MAX(CASE WHEN year = #{year} - 3 THEN fix_anbun_rate END) AS anbun_rate_3_year_ago
-            ,MAX(CASE WHEN year = #{year} - 1 THEN fix_anbun_rate_2 END) AS anbun2_rate_1_year_ago
-            ,MAX(CASE WHEN year = #{year} - 2 THEN fix_anbun_rate_2 END) AS anbun2_rate_2_year_ago
-            ,MAX(CASE WHEN year = #{year} - 3 THEN fix_anbun_rate_2 END) AS anbun2_rate_3_year_ago
+            ,MAX(fix_anbun_rate)   AS anbun_rate
+            ,MAX(fix_anbun_rate_2) AS anbun2_rate
         FROM
             infant_anbun_setting
         WHERE
-            year BETWEEN #{year} - 3 AND #{year} - 1
+            year = #{year}
         GROUP BY
              shitei_school_code
             ,ukeire_school_code
             ,ukeire2_school_code
-    </sql>
-
-    <sql id="sqlSchoolCodeMasterByPre">
-        <!--
-        学校マスタ（小学校）を教育委員会コード（PRE）単位にしたもの（登録済みリスト用）
-        学校コードは自動集計結果リストと同じく、school_code_cityを5桁0埋めした値とする
-        ※同一年度・同一教育委員会コードが複数行あっても1行に集約しておく
-        -->
-        SELECT
-             year
-            ,school_code_city AS school_code
-            ,MIN(school_nm)                      AS school_nm
-        FROM
-            m_school_code
-        WHERE
-            school_kbn = #{school_kbn}
-        GROUP BY
-             year
-            ,school_code_city
-    </sql>
-
-    <sql id="sqlSchoolCodeMaster">
-        <!--
-        学校マスタ（小学校）
-        学区域情報・学籍DBの学校コード（5桁）と突合できるように、school_code_cityを5桁0埋めした値を学校コードとする
-        ※集計後に結合するため、同一年度・同一学校コードが複数行あっても1行に集約しておく（人数が倍にならないように）
-        -->
-        SELECT
-             year
-            ,school_code_city AS school_code
-            ,MIN(school_nm)                 AS school_nm
-        FROM
-            m_school_code
-        WHERE
-            school_kbn = #{school_kbn}
-        GROUP BY
-             year
-            ,school_code_city
     </sql>
 
 </mapper>
